@@ -1,8 +1,8 @@
 # Model Failover (never stop)
 
-![Version](https://img.shields.io/badge/version-1.1.26-blue)
+![Version](https://img.shields.io/badge/version-1.1.28-blue)
 ![License](https://img.shields.io/badge/license-AGPL%203.0-blue)
-![OpenCode v1](https://img.shields.io/badge/OpenCode-v1-purple)
+![OpenCode v2](https://img.shields.io/badge/OpenCode-v2-purple)
 
 > You're in the middle of something important, the model fails, the task gets interrupted, you lose the thread. You have to pick another model, restart the flow. And if you leave it running and go to sleep? Time wasted, everything wrong. Not anymore!
 
@@ -10,37 +10,37 @@
 
 > Models fail. Your conversation doesn't.
 
-- **Auto failover** — detects the error (except if you cancelled), aborts, grabs the next model, sends "Continue." You never notice.
+- **Auto failover** — hooks the retry decision (except if you cancelled), switches the session to the next model in the chain, and lets the retry run. You never notice.
 
-- **Smart cascade** — if the second one also fails, it moves to the third. If all fail, it says so clearly. No awkward silence.
+- **Smart cascade** — if the second one also fails, it moves to the third. If all fail, it stops retrying and says so clearly. No awkward silence.
 
-- **Zero intervention** — you touch nothing. Only real errors trigger the cascade.
+- **Zero intervention** — you touch nothing. Only retryable model errors trigger the cascade.
+
+- **Cross-provider** — `switchModel()` can move between providers, not just models inside one provider.
 
 ## 🧠 Philosophy
 
-A dead session murders productivity. Model errors are expected infrastructure — you abort cleanly, pick the next one, the conversation continues.
+A dead session murders productivity. Model errors are expected infrastructure — switch the model, keep the retry, and the conversation continues.
 
-Not all errors are equal. `MessageAbortedError` is ignored — you cancelled, not a failover. Only real errors matter.
+Not all errors are equal. An aborted request is ignored — you cancelled, not a failover. Only real model errors matter.
 
 ## 🔄 How it works
 
 ```mermaid
 flowchart TD
-    A["⚠️ session.error /<br/>session.status (retry)"]
-    A --> B{"isBusy / stale?<br/>MessageAbortedError (error only)"}
-    B -->|"✅ Yes"| C["⏭️ Skip / ignore"]
-    B -->|"❌ No"| D["🛑 Start failover()"]
+    A["⚠️ session retry<br/>(model error)"]
+    A --> B{"abort error?"}
+    B -->|"✅ Yes"| C["⏭️ Leave the retry<br/>decision untouched"]
+    B -->|"❌ No"| D["🧭 stateFor(session)<br/>→ next chain model"]
 
-    D --> E{"Next model<br/>in chain?"}
-    E -->|"✅ Yes"| F["❌ Abort session<br/>→ 1s pre-abort wait"]
-    F --> G["💬 Prompt 'Continue.'<br/>with &lt;model&gt;"]
-    G --> H{"Response OK?"}
-    H -->|"✅ Yes"| I["✏️ Override model<br/>(chat.message hook)"]
-    H -.->|"❌ No"| E
-    E -->|"❌ Exhausted"| J["❌ Chain exhausted<br/>→ send message"]
+    D --> E{"Candidate<br/>available?"}
+    E -->|"✅ Yes"| F["🔀 switchModel()<br/>(cross-provider)"]
+    F -->|"ok"| G["🔁 decision.retry = true<br/>delay 1s"]
+    F -.->|"switch failed"| D
+    E -->|"❌ No / capped"| H["⛔ decision.retry = false<br/>→ terminal notice"]
 
-    K["🛑 session.deleted"]
-    K --> L["🧹 dispose()"]
+    K["🛑 session.deleted"] --> L["🧹 drop session state"]
+    M["✏️ session.model.selected"] --> N["♻️ reset chain<br/>(ignores our own switch)"]
 
     style A fill:#16213e,stroke:#e94560,color:#fff
     style B fill:#16213e,stroke:#e94560,color:#fff
@@ -48,12 +48,12 @@ flowchart TD
     style D fill:#0f3460,stroke:#53a8b6,color:#fff
     style E fill:#16213e,stroke:#e94560,color:#fff
     style F fill:#0f3460,stroke:#53a8b6,color:#fff
-    style G fill:#0f3460,stroke:#53a8b6,color:#fff
-    style H fill:#16213e,stroke:#e94560,color:#fff
-    style I fill:#1a1a2e,stroke:#e94560,color:#fff
-    style J fill:#1a1a2e,stroke:#e94560,color:#fff
+    style G fill:#1a1a2e,stroke:#53a8b6,color:#fff
+    style H fill:#1a1a2e,stroke:#e94560,color:#fff
     style K fill:#1a1a2e,stroke:#e94560,color:#fff
-    style L fill:#1a1a2e,stroke:#e94560,color:#fff
+    style L fill:#1a1a2e,stroke:#53a8b6,color:#fff
+    style M fill:#1a1a2e,stroke:#e94560,color:#fff
+    style N fill:#1a1a2e,stroke:#53a8b6,color:#fff
 ```
 
 ## 🎯 Use cases
@@ -108,31 +108,32 @@ tail -f ~/.config/opencode/model-failover.log
 
 ```log
 [2026-07-05T10:30:00] [INFO]: Config loaded
-[2026-07-05T10:30:01] [INFO]: Loaded: 3 models
-[2026-07-05T10:35:22] [INFO]: Current model: opencode/hy3-free
-[2026-07-05T10:35:25] [INFO]: Trying 0: deepseek/deepseek-flash:max
-[2026-07-05T10:35:27] [INFO]: Override: deepseek/deepseek-flash:max
-[2026-07-05T10:36:00] [INFO]: Model changed: deepseek/deepseek-flash
-[2026-07-05T10:40:00] [INFO]: Chain models exhausted
-[2026-07-05T10:45:00] [DEBUG]: Prompt aborted for deepseek/deepseek-flash, stopping cascade
-[2026-07-05T10:50:00] [DEBUG]: Stale skip: 304 (override active)
+[2026-07-05T10:30:01] [INFO]: Loaded: 4 models
+[2026-07-05T10:35:22] [INFO]: Model selected: opencode/hy3-free:high
+[2026-07-05T10:35:25] [INFO]: Failover ses_abc: opencode/hy3-free:high -> deepseek/deepseek-flash:max (switch 1)
+[2026-07-05T10:36:00] [INFO]: Failover ses_abc: deepseek/deepseek-flash:max -> deepseek/deepseek-v4-pro:high (switch 2)
+[2026-07-05T10:40:00] [INFO]: Chain exhausted for ses_abc: no model left
+[2026-07-05T10:45:00] [DEBUG]: Switch failed for openrouter/...: model unavailable
+[2026-07-05T10:50:00] [INFO]: Disposed
 ```
 
 ## 📖 Behavior
 
 | Event | Reaction |
 |---|---|
-| `session.error` (any status code) | Immediate failover — abort session, pick next model, re-prompt with "Continue." |
-| `session.status` with `status.type == "retry"` | Same failover path — skipped while busy or when an override is already active for the session. |
-| Error during failover cascade | Logged and advances to the next model in the chain. Stale `session.error` events dropped by the `isBusy` guard or when a `failoverModel` is already set for the session. |
-| `MessageAbortedError` | Ignored. |
-| Failover `prompt()` fails | Error logged, cascade advances to the next model. |
-| Chain exhausted | "❌ Failover chain exhausted." sent to session (ignored UI notice). |
-| User switches model via `/models` | Respects user's choice; next `session.error` restarts cascade from the beginning. |
+| `session.hook("retry")` with a retryable error | Walk the chain from the failed model: `switchModel()` to the next candidate and set `decision.retry = { retry: true, delay: 1000 }`. |
+| Switch fails or the entry is malformed | Skip it and try the next chain model; the attempt is logged at DEBUG. |
+| Abort error | Ignored; the retry decision is left untouched. |
+| Chain end or switch cap reached | `decision.retry = false` and one synthetic terminal notice ("❌ Failover chain exhausted."). Retrying stays off until a manual model selection. |
+| Duplicate/already-tried target | Skipped (`lastTarget`) so the cascade cannot ping-pong between two models. |
+| User switches model via `/models` | Resets switches/exhaustion for that session; the next failure starts the chain again. Our own `switchModel` event is ignored. |
+| `session.deleted` | Drops that session's state. |
+| Failover `switchModel()` throws | Logged, cascade advances to the next model. |
 
 ## 💬 Notes
 
-- Failover prompts use `synthetic: true` for model-facing text and `ignored: true` for UI-only notifications.
+- Per-session state is a bounded `Map` (`MAX_SESSIONS`); switch cap is `MAX_SWITCHES` (8) per session.
+- The terminal notice is a synthetic message with `resume: false`, so it never starts another model run.
 
 Less is more. :)
 
@@ -143,4 +144,4 @@ Less is more. :)
 
 ## 📄 License
 
-AGPL-3.0 — version 1.1.26
+AGPL-3.0 — version 1.1.28

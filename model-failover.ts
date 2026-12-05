@@ -23,7 +23,7 @@
 *	}
 *
 *	@name model-failover
-*	@version 1.1.27
+*	@version 1.1.28
 *	@author Alejandro Carraretto
 *	@assistant DeepSeek-V4
 *	@license AGPL-3.0
