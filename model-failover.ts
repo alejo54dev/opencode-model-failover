@@ -1,8 +1,10 @@
 /**
 *	model-failover.ts
 *
-*	OpenCode plugin — Intercepts OpenCode model provider errors and fails
-*	over through a configured chain of models.
+*	OpenCode plugin — fails over through a configured chain of models when a
+*	session request keeps failing. It hooks the v2 retry decision: switch the
+*	session to the next chain model and let the retry run, or stop with a
+*	terminal notice once the chain is exhausted.
 *
 *	Install: cp model-failover.ts ~/.config/opencode/plugins/model-failover.ts
 *	Config:  ~/.config/opencode/model-failover.jsonc
@@ -57,8 +59,9 @@ const CONFIG : Config =
 } ;
 
 // Cascade guard — frozen values, not user knobs
-const PRE_WAIT_MS      = 1000 ;          // delay before each chain attempt
-const ATTEMPT_TIMEOUT  = 300_000 ;       // max wait for one forced prompt to settle
+const PRE_WAIT_MS  = 1000 ;   // delay the retry after a successful switch
+const MAX_SESSIONS = 64 ;     // per-session state kept before the oldest is dropped
+const MAX_SWITCHES = 8 ;      // model switches per session before the chain is terminal
 
 // ─── Interfaces ────────────────────────────────────────────────────────────
 
@@ -82,12 +85,31 @@ interface ParsedModel
 	variant?   : string ;
 }
 
+// SessionRetry input from the v2 retry hook (structural subset)
+interface RetryInput
+{
+	sessionID : string ;
+	agent : string ;
+	model : ParsedModel ;
+	error : { type : string; message : string; status? : number } ;
+	attempt : number ;
+	decision : { retry : false } | { retry : true; delay : number } ;
+}
+
 interface SessionEventData
 {
 	sessionID? : string ;
-	status? : { type : string } ;
-	error? : { type? : string; message? : string; status? : number } ;
 	model? : ParsedModel ;
+}
+
+// Per-session failover bookkeeping
+interface SessionState
+{
+	original      : ParsedModel | null ;
+	lastTarget    : string | null ;
+	programmatic  : string | null ;
+	switches      : number ;
+	exhausted     : boolean ;
 }
 
 // ─── Global Helpers ──────────────────────────────────────────────────────────
@@ -146,29 +168,21 @@ function log( level : number, message : string ) : void
 	catch {}
 }
 
-// Resolve after ms milliseconds
-function sleep( ms : number ) : Promise< void >
-{
-	return new Promise( resolve => setTimeout( resolve, ms ) ) ;
-}
-
 // ─── ModelFailover ──────────────────────────────────────────────────────────
 
 class ModelFailover
 {
-	private config        : Config ;
-	private client        : Context[ "session" ] ;
-	private sessionID     : string | null   = null ;
-	private originalModel : ParsedModel | null = null ;
-	private failoverModel : ParsedModel | null = null ;
-	private isBusy        : boolean = false ;
+	private config  : Config ;
+	private client  : Context[ "session" ] ;
+	private sessions : Map<string, SessionState> = new Map() ;
 
-	// Initialize: store config + client, no side effects
 	constructor( config : Config, client : Context[ "session" ] )
 	{
 		this.config = config ;
 		this.client = client ;
 	}
+
+	// ── Internal helpers ───────────────────────────────────────────────
 
 	// Parse a "provider/model" string into providerID + modelID + optional variant
 	protected parseEntry( entry : ChainEntry ) : ParsedModel | null
@@ -184,234 +198,225 @@ class ModelFailover
 		} ;
 	}
 
+	// Stable identity of a model reference
+	protected key( model : ParsedModel | null ) : string
+	{
+		return model ? `${ model.providerID }/${ model.id }:${ model.variant ?? "" }` : "" ;
+	}
+
 	// Identity comparison between two model references
 	protected sameModel( a : ParsedModel | null, b : ParsedModel | null ) : boolean
 	{
 		return !! a && !! b && a.providerID == b.providerID && a.id == b.id && a.variant == b.variant ;
 	}
 
-	// Last update timestamp of a session, used to tell a fresh run from a stale one
-	protected async sessionUpdated( sessionID : string ) : Promise< number >
+	// Get (or create) the state of a session, dropping the oldest when full
+	protected stateFor( sessionID : string ) : SessionState
 	{
-		try
+		let state = this.sessions.get( sessionID ) ;
+
+		if ( ! state )
 		{
-			const session = await this.client.get( { sessionID } ) ;
-			return ( session as { time? : { updated? : number } } )?.time?.updated ?? 0 ;
+			state = { original : null, lastTarget : null, programmatic : null, switches : 0, exhausted : false } ;
+			this.sessions.set( sessionID, state ) ;
+
+			while ( this.sessions.size > MAX_SESSIONS )
+			{
+				const oldest = this.sessions.keys().next().value ;
+
+				if ( oldest === undefined || oldest == sessionID ) break ;
+				this.sessions.delete( oldest ) ;
+			}
 		}
-		catch
-		{
-			return 0 ;
-		}
+
+		return state ;
 	}
 
-	// Poll until the session reports the wanted outcome after the given update time
-	protected async waitForOutcome( sessionID : string, target : string, after : number ) : Promise< boolean >
+	// True when the error is worth a model switch (never for aborts)
+	protected shouldFailover( error : RetryInput[ "error" ] ) : boolean
 	{
-		const deadline = Date.now() + ATTEMPT_TIMEOUT ;
+		const message = ( error?.message ?? "" ).toLowerCase() ;
+		const type    = ( error?.type ?? "" ).toLowerCase() ;
 
-		await sleep( 1500 ) ;
+		if ( message == "aborted" || message.includes( "aborted" ) ) return false ;
+		if ( type.includes( "abort" ) ) return false ;
 
-		while ( Date.now() < deadline )
-		{
-			try
-			{
-				const session = await this.client.get( { sessionID } ) ;
-				const outcome = ( session as { outcome? : string } )?.outcome ;
-				const updated = ( session as { time? : { updated? : number } } )?.time?.updated ?? 0 ;
-
-				if ( outcome == target && updated > after ) return true ;
-			}
-			catch {}
-
-			await sleep( 2000 ) ;
-		}
-
-		return false ;
+		return true ;
 	}
 
-	// Iterate the model chain, cancel the failed run, try each model in sequence until one settles OK
-	protected async failover( sessionID : string ) : Promise< void >
+	// Next chain model after the failed one, skipping the model just tried
+	protected nextTarget( state : SessionState, failed : ParsedModel ) : ParsedModel | null
 	{
-		if ( this.isBusy ) return ;
-		if ( ! this.config?.chain?.length ) return ;
-		if ( ! sessionID ) return ;
-
-		this.isBusy = true ;
-
-		try
+		const chain = this.config.chain ;
+		const index = chain.findIndex( ( e ) =>
 		{
-			const chain = this.config.chain ;
+			const model = this.parseEntry( e ) ;
 
-			for ( let i = 0 ; i < chain.length ; i ++ )
-			{
-				const entry = chain[ i ] ;
-				const model = this.parseEntry( entry ) ;
-				const label = `${ entry.model }${ entry.variant ? ":" + entry.variant : "" }` ;
+			return !! model && this.sameModel( model, failed ) ;
+		} ) ;
 
-				if ( ! model )
-				{
-					log( LOG_LEVEL.ERROR, `Bad model at [${ i }]: ${ entry.model }, skipping` ) ;
-					continue ;
-				}
+		const start = index >= 0 ? index + 1 : 0 ;
 
-				await sleep( PRE_WAIT_MS ) ;
-
-				log( LOG_LEVEL.INFO, `Trying ${ i }: ${ label }` ) ;
-				await this.client.interrupt( { sessionID, resume : false } ).catch( () => {} ) ;
-
-				try
-				{
-					await this.client.switchModel( { sessionID, model } ) ;
-
-					const before = await this.sessionUpdated( sessionID ) ;
-
-					await this.client.prompt( {
-						sessionID ,
-						text : "Continue." ,
-						metadata : { source : "model-failover", model : label } ,
-					} ) ;
-
-					if ( await this.waitForOutcome( sessionID, "succeeded", before ) )
-					{
-						log( LOG_LEVEL.INFO, `Override: ${ label }` ) ;
-						this.failoverModel = model ;
-						return ;
-					}
-
-					const session = await this.client.get( { sessionID } ) ;
-					const outcome = ( session as { outcome? : string } )?.outcome ;
-
-					log( LOG_LEVEL.DEBUG, `Attempt for ${ label } ended with outcome=${ outcome ?? "unknown" }` ) ;
-				}
-				catch ( err )
-				{
-					log( LOG_LEVEL.DEBUG, `Prompt failed for ${ label }: ${ ( err as Error )?.message ?? String( err ) }` ) ;
-				}
-			}
-
-			this.failoverModel = null ;
-			log( LOG_LEVEL.INFO, "Chain models exhausted" ) ;
-
-			await this.client.interrupt( { sessionID, resume : false } ).catch( () => {} ) ;
-			await this.client.synthetic( {
-				sessionID ,
-				text : "❌ Failover chain exhausted." ,
-				description : "model-failover" ,
-			} ).catch( ( err ) =>
-			{
-				log( LOG_LEVEL.DEBUG, `Exhausted notice error for ${ sessionID }: ${ ( err as Error )?.message ?? "unknown" }` ) ;
-			} ) ;
-		}
-		finally
+		for ( let i = start ; i < chain.length ; i ++ )
 		{
-			this.isBusy = false ;
+			const model = this.parseEntry( chain[ i ] ) ;
+
+			if ( ! model ) continue ;
+			if ( this.sameModel( model, failed ) ) continue ;
+			if ( state.lastTarget == this.key( model ) ) continue ;
+
+			return model ;
 		}
+
+		return null ;
+	}
+
+	// Stop retrying and leave a visible terminal notice (once per session)
+	protected async terminal( sessionID : string, state : SessionState, reason : string ) : Promise< void >
+	{
+		if ( state.exhausted ) return ;
+
+		state.exhausted = true ;
+		log( LOG_LEVEL.INFO, `Chain exhausted for ${ sessionID }: ${ reason }` ) ;
+
+		await this.client.synthetic( {
+			sessionID ,
+			text : "❌ Failover chain exhausted." ,
+			description : "model-failover" ,
+			resume : false ,
+		} ).catch( ( err ) =>
+		{
+			log( LOG_LEVEL.DEBUG, `Exhausted notice error for ${ sessionID }: ${ ( err as Error )?.message ?? "unknown" }` ) ;
+		} ) ;
 	}
 
 	// ── Public hooks ──────────────────────────────────────────────────────
 
-	// Handle events: deleted → dispose, retry/failure → failover, model selected → track
-	public async onEvent( event : { type : string; data? : SessionEventData } ) : Promise< void >
+	// Retry hook: switch to the next chain model and let the retry run, or stop
+	public async onRetry( input : RetryInput ) : Promise< void >
+	{
+		try
+		{
+			if ( ! this.config?.chain?.length ) return ;
+			if ( ! input?.sessionID || ! input.model ) return ;
+			if ( ! this.shouldFailover( input.error ) ) return ;
+
+			const state = this.stateFor( input.sessionID ) ;
+
+			if ( state.exhausted )
+			{
+				input.decision = { retry : false } ;
+				return ;
+			}
+
+			const failed = input.model ;
+
+			if ( state.switches >= MAX_SWITCHES )
+			{
+				input.decision = { retry : false } ;
+				await this.terminal( input.sessionID, state, `${ state.switches } switches` ) ;
+				return ;
+			}
+
+			let target = this.nextTarget( state, failed ) ;
+
+			while ( target )
+			{
+				const label = `${ target.providerID }/${ target.id }${ target.variant ? ":" + target.variant : "" }` ;
+
+				try
+				{
+					state.programmatic = this.key( target ) ;
+					await this.client.switchModel( { sessionID : input.sessionID, model : target } ) ;
+
+					state.lastTarget = this.key( target ) ;
+					state.switches ++ ;
+					input.decision = { retry : true, delay : PRE_WAIT_MS } ;
+
+					log( LOG_LEVEL.INFO, `Failover ${ input.sessionID }: ${ this.key( failed ) } -> ${ label } (switch ${ state.switches })` ) ;
+					return ;
+				}
+				catch ( err )
+				{
+					log( LOG_LEVEL.DEBUG, `Switch failed for ${ label }: ${ ( err as Error )?.message ?? String( err ) }` ) ;
+
+					state.lastTarget = this.key( target ) ;
+					target = this.nextTarget( state, failed ) ;
+				}
+			}
+
+			input.decision = { retry : false } ;
+			await this.terminal( input.sessionID, state, "no model left" ) ;
+		}
+		catch ( err )
+		{
+			log( LOG_LEVEL.ERROR, `retry hook: ${ ( err as Error )?.message ?? String( err ) }` ) ;
+			input.decision = { retry : false } ;
+		}
+	}
+
+	// Handle lifecycle events: manual model selection resets, deletion frees state
+	public onEvent( event : { type : string; data? : SessionEventData } ) : void
 	{
 		const data = event.data ?? {} ;
+		const sid  = data.sessionID ;
+
+		if ( ! sid ) return ;
 
 		if ( event.type == "session.deleted" )
 		{
-			this.dispose() ;
+			this.sessions.delete( sid ) ;
 			return ;
 		}
 
-		if ( event.type == "session.model.selected" )
+		if ( event.type != "session.model.selected" ) return ;
+		if ( ! data.model?.id ) return ;
+
+		const state = this.stateFor( sid ) ;
+		const key   = this.key( data.model ) ;
+
+		// Ignore the selection emitted by our own switchModel call.
+		if ( state.programmatic == key )
 		{
-			const sid = data.sessionID ;
-
-			if ( ! sid || ! data.model?.id ) return ;
-			if ( this.isBusy ) return ;
-
-			this.sessionID = sid ;
-
-			if ( this.failoverModel && this.sameModel( data.model, this.failoverModel ) ) return ;
-
-			if ( ! this.sameModel( data.model, this.originalModel ) )
-			{
-				this.failoverModel = null ;
-				this.originalModel = { providerID : data.model.providerID, id : data.model.id, variant : data.model.variant } ;
-
-				log( LOG_LEVEL.INFO, `Model changed: ${ this.originalModel.providerID }/${ this.originalModel.id }` ) ;
-			}
-
+			state.programmatic = null ;
 			return ;
 		}
 
-		if ( event.type == "session.retry.scheduled" || event.type == "session.status" )
-		{
-			const sid = data.sessionID ;
-			const retrying = event.type == "session.retry.scheduled" || data.status?.type == "retry" ;
+		state.original     = { providerID : data.model.providerID, id : data.model.id, variant : data.model.variant } ;
+		state.lastTarget   = null ;
+		state.programmatic = null ;
+		state.switches     = 0 ;
+		state.exhausted    = false ;
 
-			if ( ! sid || ! retrying ) return ;
-			if ( this.isBusy || this.failoverModel ) return ;
-
-			this.sessionID = sid ;
-			log( LOG_LEVEL.DEBUG, `Cascade retry ${ sid }` ) ;
-
-			await this.failover( sid ) ;
-			return ;
-		}
-
-		if ( event.type != "session.execution.failed" ) return ;
-
-		const err = data.error ;
-		if ( ( err?.message ?? "" ) == "Aborted" ) return ;
-		if ( ( err?.type ?? "" ).toLowerCase().includes( "abort" ) ) return ;
-
-		const sid = data.sessionID ;
-		if ( ! sid ) return ;
-		if ( this.isBusy ) return ;
-
-		if ( this.failoverModel && sid == this.sessionID )
-		{
-			log( LOG_LEVEL.DEBUG, `Stale skip: ${ err?.status ?? "?" } (override active)` ) ;
-			return ;
-		}
-
-		this.sessionID = sid ;
-
-		log( LOG_LEVEL.ERROR,
-			`Fail: ${ this.originalModel?.providerID ?? "?" }/${ this.originalModel?.id ?? "?" } — ${ err?.status ?? "?" }`,
-		);
-
-		await this.failover( sid ) ;
+		log( LOG_LEVEL.INFO, `Model selected: ${ key }` ) ;
 	}
 
-	// Dispose: clear all session state: sessionID, original/failover model, busy flag
+	// Dispose: clear all per-session state
 	public dispose() : void
 	{
-		this.sessionID     = null ;
-		this.originalModel = null ;
-		this.failoverModel = null ;
-		this.isBusy        = false ;
-
+		this.sessions.clear() ;
 		log( LOG_LEVEL.INFO, "Disposed" ) ;
 	}
 }
 
 // ─── Plugin ────────────────────────────────────────────────────────────────
 
-// Plugin factory: load config, build ModelFailover, register event subscription
+// Plugin factory: load config, register the retry hook + lifecycle events
 export default Plugin.define( {
 	id : "model-failover" ,
-	async setup( ctx : Context ) : Promise< () => void >
+	async setup( ctx : Context ) : Promise< () => Promise< void > >
 	{
 		const opts = loadConfig() ;
 
 		if ( ! opts.enabled )
 		{
 			log( LOG_LEVEL.INFO, "Disabled" ) ;
-			return () => {} ;
+			return async () => {} ;
 		}
 
 		const mf = new ModelFailover( opts, ctx.session ) ;
 		const controller = new AbortController() ;
+		const registration = await ctx.session.hook( "retry" , ( event ) => mf.onRetry( event as unknown as RetryInput ) ) ;
 
 		void ( async () =>
 		{
@@ -419,10 +424,10 @@ export default Plugin.define( {
 			{
 				for await ( const event of ctx.event.subscribe( {
 					signal : controller.signal ,
-					types : [ "session.deleted", "session.retry.scheduled", "session.status", "session.execution.failed", "session.model.selected" ] ,
+					types : [ "session.deleted", "session.model.selected" ] ,
 				} ) )
 				{
-					await mf.onEvent( event as unknown as { type : string; data? : SessionEventData } ) ;
+					mf.onEvent( event as unknown as { type : string; data? : SessionEventData } ) ;
 				}
 			}
 			catch ( err )
@@ -433,9 +438,10 @@ export default Plugin.define( {
 			}
 		} )() ;
 
-		return () =>
+		return async () =>
 		{
 			controller.abort() ;
+			await registration.dispose().catch( () => {} ) ;
 			mf.dispose() ;
 		} ;
 	}
