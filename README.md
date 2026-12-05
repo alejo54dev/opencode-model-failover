@@ -14,7 +14,7 @@
 
 - **Smart cascade** — if the second one also fails, it moves to the third. If all fail, it stops retrying and says so clearly. No awkward silence.
 
-- **Zero intervention** — you touch nothing. The plugin decides on the next retry cycle; aborted requests are left alone.
+- **Zero intervention** — you touch nothing. The plugin decides when OpenCode asks whether to retry; aborted requests are left alone.
 
 - **Cross-provider** — `switchModel()` can move between providers, not just models inside one provider.
 

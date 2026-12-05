@@ -14,10 +14,11 @@
 *		"enabled": true,
 *		"chain":
 *		[
-*			{ "model": "opencode/hy3-free", "variant": "high" },
-*			{ "model": "opencode/deepseek-v4-flash-free", "variant": "max" },
+*			{ "model": "openrouter/deepseek/deepseek-v4.1-flash-1017", "variant": "max" },
 *			{ "model": "deepseek/deepseek-flash", "variant": "max" },
-*			{ "model": "deepseek/deepseek-v4-pro", "variant": "high" },
+*			{ "model": "openrouter/tencent/hy4-flash", "variant": "high" },
+*			{ "model": "openrouter/nvidia/nemotron-3.5-super-vl:free", "variant": "high" },
+*			{ "model": "openrouter/cohere/north-mini-code:free", "variant": "high" },
 *		],
 *		"log_level": "info",    // "silent" | "error" | "info" | "debug"
 *	}
