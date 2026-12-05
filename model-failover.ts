@@ -23,7 +23,7 @@
 *	}
 *
 *	@name model-failover
-*	@version 1.1.28
+*	@version 1.1.29
 *	@author Alejandro Carraretto
 *	@assistant DeepSeek-V4
 *	@license AGPL-3.0
@@ -105,7 +105,6 @@ interface SessionEventData
 // Per-session failover bookkeeping
 interface SessionState
 {
-	original      : ParsedModel | null ;
 	lastTarget    : string | null ;
 	programmatic  : string | null ;
 	switches      : number ;
@@ -217,7 +216,7 @@ class ModelFailover
 
 		if ( ! state )
 		{
-			state = { original : null, lastTarget : null, programmatic : null, switches : 0, exhausted : false } ;
+			state = { lastTarget : null, programmatic : null, switches : 0, exhausted : false } ;
 			this.sessions.set( sessionID, state ) ;
 
 			while ( this.sessions.size > MAX_SESSIONS )
@@ -382,7 +381,6 @@ class ModelFailover
 			return ;
 		}
 
-		state.original     = { providerID : data.model.providerID, id : data.model.id, variant : data.model.variant } ;
 		state.lastTarget   = null ;
 		state.programmatic = null ;
 		state.switches     = 0 ;
