@@ -22,7 +22,7 @@
 
 A dead session murders productivity. Model errors are expected infrastructure — switch the model, keep the retry, and the conversation continues.
 
-Not all errors are equal. An aborted request is ignored — you cancelled, not a failover. Only real model errors matter.
+Not all errors are equal. An aborted request is ignored — you cancelled, not a failover. Only non-abort failures matter.
 
 ## 🔄 How it works
 
@@ -127,7 +127,8 @@ tail -f ~/.config/opencode/model-failover.log
 | Event | Reaction |
 |---|---|
 | `session.hook("retry")` with a non-abort error | Walk the chain from the failed model: `switchModel()` to the next candidate and set `decision.retry = { retry: true, delay: 1000 }`. |
-| Switch fails or the entry is malformed | Log at DEBUG, mark it as `lastTarget` and advance to the next chain model. |
+| Switch fails | Log at DEBUG, mark it as `lastTarget` and advance to the next chain model. |
+| Malformed chain entry (no `/`, or filtered at load time) | Silently skipped; the walk continues with the next entry. |
 | Abort error (`message` contains "aborted", or `type` contains "abort") | Ignored; the retry decision is left untouched. |
 | Chain empty, no `sessionID`, or no `model` | Ignored; the retry decision is left untouched. |
 | Chain end or switch cap (`8`) reached | `decision.retry = false` and one synthetic terminal notice ("❌ Failover chain exhausted."). Retrying stays off until a manual model selection. |
