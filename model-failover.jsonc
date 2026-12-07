@@ -3,8 +3,9 @@
 	"chain":
 	[
 		{ "model": "deepseek/deepseek-flash", "variant": "max" },
-		{ "model": "opencode/deepseek-v4.1-flash-free", "variant": "max" },
-		{ "model": "poolside/poolside/laguna-s-2.1" },
+		{ "model": "openrouter/deepseek/deepseek-v4.1-flash-1017", "variant": "max" },
+		{ "model": "openrouter/tencent/hy4-flash", "variant": "high" },
+		{ "model": "openrouter/nvidia/nemotron-3.5-super-vl:free", "variant": "high" },
 	],
 	"log_level": "info",    // "silent" | "error" | "info" | "debug"
 }
