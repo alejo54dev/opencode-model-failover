@@ -12,16 +12,16 @@
 *		"enabled": true,
 *		"chain":
 *		[
-*			{ "model": "opencode/hy3-free", "variant": "high" },
-*			{ "model": "opencode/deepseek-v4-flash-free", "variant": "max" },
+*			{ "model": "openrouter/deepseek/deepseek-v4.1-flash-1017", "variant": "max" },
 *			{ "model": "deepseek/deepseek-flash", "variant": "max" },
-*			{ "model": "deepseek/deepseek-v4-pro", "variant": "high" },
+*			{ "model": "openrouter/tencent/hy4-flash", "variant": "high" },
+*			{ "model": "openrouter/nvidia/nemotron-3.5-super-vl:free", "variant": "high" },
 *		],
 *		"log_level": "info",    // "silent" | "error" | "info" | "debug"
 *	}
 *
 *	@name model-failover
-*	@version 1.1.26
+*	@version 1.1.27
 *	@author Alejandro Carraretto
 *	@assistant DeepSeek-V4
 *	@license AGPL-3.0

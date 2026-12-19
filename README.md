@@ -1,6 +1,6 @@
 # Model Failover (never stop)
 
-![Version](https://img.shields.io/badge/version-1.1.26-blue)
+![Version](https://img.shields.io/badge/version-1.1.27-blue)
 ![License](https://img.shields.io/badge/license-AGPL%203.0-blue)
 ![OpenCode v1](https://img.shields.io/badge/OpenCode-v1-purple)
 
@@ -83,10 +83,10 @@ Copy `model-failover.jsonc` (included in this repo) to `~/.config/opencode/` and
 	"enabled": true,
 	"chain":
 	[
+		{ "model": "openrouter/deepseek/deepseek-v4.1-flash-1017", "variant": "max" },
 		{ "model": "deepseek/deepseek-flash", "variant": "max" },
-		{ "model": "poolside/poolside/laguna-s-2.1", "variant": "high" },
-		{ "model": "nvidia/nvidia/nemotron-3-super-120b-a12b" },
-		{ "model": "openrouter/nvidia/nemotron-3-super-120b-a12b:free" }
+		{ "model": "openrouter/tencent/hy4-flash", "variant": "high" },
+		{ "model": "openrouter/nvidia/nemotron-3.5-super-vl:free", "variant": "high" }
 	],
 	"log_level": "info",    // "silent" | "error" | "info" | "debug"
 }
@@ -143,4 +143,4 @@ Less is more. :)
 
 ## 📄 License
 
-AGPL-3.0 — version 1.1.26
+AGPL-3.0 — version 1.1.27
